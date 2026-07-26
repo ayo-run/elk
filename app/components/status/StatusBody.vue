@@ -15,7 +15,7 @@ const {
 
 const hasQuote = computed(() => 'quote' in status && !!status.quote)
 
-const { translation } = await useTranslation(status, getLanguageCode())
+const { translation } = useTranslation(status, getLanguageCode())
 
 const emojisObject = useEmojisFallback(() => status.emojis)
 const vnode = computed(() => {

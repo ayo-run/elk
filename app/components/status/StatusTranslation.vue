@@ -9,12 +9,12 @@ const {
   toggle: _toggleTranslation,
   translation,
   enabled: isTranslationEnabled,
-} = await useTranslation(status, getLanguageCode())
+} = useTranslation(status, getLanguageCode())
 const preferenceHideTranslation = usePreferences('hideTranslation')
 
 const showButton = computed(() =>
   !preferenceHideTranslation.value
-  && isTranslationEnabled
+  && isTranslationEnabled.value
   && status.content.trim().length,
 )
 

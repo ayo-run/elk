@@ -42,7 +42,52 @@ export const supportedTranslationCodes = [
   'zh',
 ] as const
 
-const translationAPISupported = 'Translator' in globalThis && 'LanguageDetector' in globalThis
+// Detected lazily: the globals are absent during SSR, and a module-scope
+// constant would freeze that answer for the whole client session.
+function isTranslationAPISupported() {
+  return 'Translator' in globalThis && 'LanguageDetector' in globalThis
+}
+
+const translationAvailability = new Map<string, Promise<boolean>>()
+
+/**
+ * Whether `from` can be translated to `to`, without ever throwing.
+ *
+ * `Translator.availability()` rejects — or throws synchronously — for language
+ * tags Chrome refuses to accept and when the API is gated by policy, and
+ * `status.language` comes straight off the wire. In that case we fall back to
+ * the languages the configured translation API supports.
+ *
+ * Memoised per language pair: the timeline calls this once per status.
+ */
+export function isTranslationAvailable(from: string, to: string): Promise<boolean> {
+  const key = `${from}->${to}`
+  let availability = translationAvailability.get(key)
+  if (!availability) {
+    availability = probeTranslationAvailability(from, to)
+    translationAvailability.set(key, availability)
+  }
+  return availability
+}
+
+async function probeTranslationAvailability(from: string, to: string) {
+  if (isTranslationAPISupported()) {
+    try {
+      // `await` inside `try` catches both a synchronous throw and a rejection.
+      const availability = await (globalThis as any).Translator.availability({
+        sourceLanguage: from,
+        targetLanguage: to,
+      })
+      return availability !== 'unavailable'
+    }
+    catch (error) {
+      console.warn('Translator.availability() failed, falling back to the translation API: ', error)
+    }
+  }
+
+  return supportedTranslationCodes.includes(from as any)
+    && supportedTranslationCodes.includes(to as any)
+}
 
 const anchorMarkupRegEx = /<a[^>]*>.*?<\/a>/g
 const LANGUAGE_CODE_REGEX = /-.*$/
@@ -109,31 +154,29 @@ const translations = new WeakMap<mastodon.v1.Status | mastodon.v1.StatusEdit, {
   error: string
 }>()
 
-export async function useTranslation(status: mastodon.v1.Status | mastodon.v1.StatusEdit, to: string) {
+export function useTranslation(status: mastodon.v1.Status | mastodon.v1.StatusEdit, to: string) {
   if (!translations.has(status))
     translations.set(status, reactive({ visible: false, text: '', success: false, error: '' }))
 
   const translation = translations.get(status)!
   const userSettings = useUserSettings()
 
-  let shouldTranslate = false
-  if ('language' in status) {
-    shouldTranslate = typeof status.language === 'string' && status.language !== to && !userSettings.value.disabledTranslationLanguages.includes(status.language)
-    if (!translationAPISupported) {
-      shouldTranslate = shouldTranslate && supportedTranslationCodes.includes(to as any)
-        && supportedTranslationCodes.includes(status.language as any)
-    }
-    else {
-      shouldTranslate = shouldTranslate && (await (globalThis as any).Translator.availability({
-        sourceLanguage: status.language,
-        targetLanguage: to,
-      })) !== 'unavailable'
-    }
+  // Must stay synchronous: awaiting here turns every component calling this
+  // composable into an async one, and a rejected setup promise leaves their
+  // `<Suspense>` boundary unresolved — the status then renders as blank space.
+  const enabled = /*! !useRuntimeConfig().public.translateApi && */ ref(false)
+
+  if ('language' in status
+    && typeof status.language === 'string'
+    && status.language !== to
+    && !userSettings.value.disabledTranslationLanguages.includes(status.language)) {
+    isTranslationAvailable(status.language, to).then((available) => {
+      enabled.value = available
+    })
   }
-  const enabled = /*! !useRuntimeConfig().public.translateApi && */ shouldTranslate
 
   async function toggle() {
-    if (!shouldTranslate)
+    if (!enabled.value)
       return
 
     if (!translation.text) {
@@ -144,25 +187,28 @@ export async function useTranslation(status: mastodon.v1.Status | mastodon.v1.St
           success: false,
         },
       }
-      if (translationAPISupported && 'language' in status) {
-        let sourceLanguage = status.language
-        if (!sourceLanguage) {
-          const languageDetector = await (globalThis as any).LanguageDetector.create()
-          // Make sure HTML markup doesn't derail language detection.
-          const div = document.createElement('div')
-          div.innerHTML = status.content
-          // eslint-disable-next-line unicorn/prefer-dom-node-text-content
-          const detectedLanguages = await languageDetector.detect(div.innerText)
-          sourceLanguage = detectedLanguages[0].detectedLanguage
-          if (sourceLanguage === 'und') {
-            throw new Error('Could not detect source language.')
-          }
-        }
-        const translator = await (globalThis as any).Translator.create({
-          sourceLanguage,
-          targetLanguage: to,
-        })
+      if (isTranslationAPISupported() && 'language' in status) {
+        // Everything below can reject — detection, creation and translation
+        // alike. Surface the failure as a translation error instead of letting
+        // it escape as an unhandled rejection.
         try {
+          let sourceLanguage = status.language
+          if (!sourceLanguage) {
+            const languageDetector = await (globalThis as any).LanguageDetector.create()
+            // Make sure HTML markup doesn't derail language detection.
+            const div = document.createElement('div')
+            div.innerHTML = status.content
+            // eslint-disable-next-line unicorn/prefer-dom-node-text-content
+            const detectedLanguages = await languageDetector.detect(div.innerText)
+            sourceLanguage = detectedLanguages[0].detectedLanguage
+            if (sourceLanguage === 'und') {
+              throw new Error('Could not detect source language.')
+            }
+          }
+          const translator = await (globalThis as any).Translator.create({
+            sourceLanguage,
+            targetLanguage: to,
+          })
           let text = await translator.translate(status.content)
           text = replaceTranslatedLinksWithOriginal(text)
           translated.value = {
